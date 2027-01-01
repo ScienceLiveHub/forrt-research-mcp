@@ -317,6 +317,10 @@ What it catches that reading the file cannot:
 - a required field neither prefilled nor carried forward;
 - a value over the template's own cap, an invalid vocabulary term, a malformed
   date, an unresolved `{{TOKEN}}`, or a DOI that does not resolve;
+- a **Wikidata item** that does not exist, is a name or disambiguation page (a
+  search for "flood" returns the surname first), or does not match its label;
+  every other item is listed with its description, so the sense can be checked;
+- a completion date that is really the **release date** from `CITATION.cff`;
 - a `carry_forward` edge running backwards through the chain.
 
 Fields the wizard fills itself are exempt rather than reported missing:

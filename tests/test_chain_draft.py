@@ -71,6 +71,12 @@ GOOD = {
 }
 
 
+WIKIDATA = {
+    "Q8068": {"label": "flood", "description": "overflow of water", "instanceOf": ["Q8065"]},
+    "Q16869970": {"label": "Flood", "description": "family name", "instanceOf": ["Q101352"]},
+}
+
+
 @pytest.fixture(autouse=True)
 def _offline(monkeypatch):
     """No network: the bundled snapshot supplies the templates, DOIs resolve."""
@@ -82,6 +88,8 @@ def _offline(monkeypatch):
                         lambda name, live=True: real_vocab(name, live=False))
     monkeypatch.setattr(CD, "resolve_doi", lambda doi: {
         "doi": doi, "resolves": True, "status": 200, "title": "A resolvable thing"})
+    monkeypatch.setattr(CD, "wikidata_items",
+                        lambda qids: {q: WIKIDATA.get(q) for q in qids})
 
 
 def check(tmp_path, mutate=None) -> dict:
@@ -276,3 +284,59 @@ class TestEnvelope:
         p.write_text("{not json")
         with pytest.raises(ApiError, match="not valid JSON"):
             CD.validate_chain_draft(str(p))
+
+
+class TestWikidataItems:
+    """A surname was signed-ready as a keyword: shape and label looked fine."""
+
+    @staticmethod
+    def _with(qid, label="flood"):
+        def mutate(d):
+            d["steps"][3]["prefill"]["keywordSelection"] = [
+                {"uri": f"http://www.wikidata.org/entity/{qid}", "label": label}]
+        return mutate
+
+    @staticmethod
+    def _found(r):
+        return [f for f in r["findings"] if f["check"] == "wikidata"]
+
+    def test_the_right_item_is_reported_with_its_description(self, tmp_path):
+        r = check(tmp_path, self._with("Q8068"))
+        assert r["readyForWizard"] is True
+        assert "overflow of water" in self._found(r)[0]["message"]
+
+    def test_a_surname_blocks_publication(self, tmp_path):
+        r = check(tmp_path, self._with("Q16869970", "Flood"))
+        assert r["readyForWizard"] is False
+        assert "family name" in self._found(r)[0]["message"]
+
+    def test_a_missing_item_blocks_publication(self, tmp_path):
+        assert check(tmp_path, self._with("Q999999999"))["readyForWizard"] is False
+
+    def test_a_label_that_names_another_item_is_flagged(self, tmp_path):
+        r = check(tmp_path, self._with("Q8068", "drought"))
+        assert self._found(r)[0]["severity"] == "warning"
+
+    def test_a_single_object_field_is_checked_too(self, tmp_path):
+        def mutate(d):
+            d["steps"][3]["prefill"]["disciplineSelection"] = {
+                "uri": "http://www.wikidata.org/entity/Q16869970", "label": "Flood"}
+        assert check(tmp_path, mutate)["readyForWizard"] is False
+
+    def test_an_outage_warns_and_does_not_block(self, tmp_path, monkeypatch):
+        def down(qids):
+            raise CD.GroundingError("HTTP 503")
+        monkeypatch.setattr(CD, "wikidata_items", down)
+        r = check(tmp_path, self._with("Q8068"))
+        assert r["readyForWizard"] is True
+        assert self._found(r)[0]["severity"] == "warning"
+
+
+@pytest.mark.parametrize("source,flagged", [
+    ("CITATION.cff", True), ("nanopubs/drafts/05_outcome.md", False)])
+def test_a_release_date_used_as_completion_date_is_flagged(tmp_path, source, flagged):
+    def mutate(d):
+        d["steps"][4]["provenance"] = {"date": source}
+    r = check(tmp_path, mutate)
+    assert r["readyForWizard"] is True
+    assert any(f["check"] == "date" for f in r["findings"]) is flagged
