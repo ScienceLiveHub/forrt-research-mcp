@@ -30,7 +30,7 @@ import re
 from pathlib import Path
 
 from .api import ApiError
-from .grounding import GroundingError, resolve_doi
+from .grounding import GroundingError, resolve_doi, wikidata_items
 from .templates import VOCABULARIES, matches_term, registry, template_fields, vocabulary
 
 SCHEMA_KIND = "forrt-chain-draft"
@@ -58,6 +58,21 @@ COMPLEX_FIELDS: dict[tuple[str, str], dict] = {
     ("07_research_software", "researchOutputs"): {"shape": "list[str]"},
 }
 
+# `instance of` values that are never what a topic, keyword or discipline means.
+# A label search for "flood" returns the surname Flood (Q16869970) first, and a
+# real chain draft passed this check with it. Mirrors NOT_A_TOPIC in the
+# template's `scripts/build_chain_draft.py`.
+NOT_A_TOPIC = {
+    "Q101352": "a family name",
+    "Q202444": "a given name",
+    "Q12308941": "a male given name",
+    "Q11879590": "a female given name",
+    "Q3409032": "a unisex given name",
+    "Q4167410": "a disambiguation page",
+    "Q22808320": "a human name disambiguation page",
+}
+
+_WIKIDATA_URI_RE = re.compile(r"^https?://www\.wikidata\.org/(?:entity|wiki)/(Q\d+)$")
 _DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s)\]\"'<>,;`*]+")
 _PLACEHOLDER_RE = re.compile(r"«[^»]*»|\{\{[A-Z0-9_]+\}\}|_not yet published_")
 # YYYY-MM-DD; the wizard converts this to a JS Date before passing it on.
@@ -311,6 +326,70 @@ def _check_dois(draft: dict) -> list[dict]:
     return out
 
 
+def _check_wikidata(draft: dict) -> list[dict]:
+    """Every Wikidata item exists, is not a name, and is the one its label says.
+
+    Each item is also reported with its description: whether the sense is right is
+    a judgement, and a bare QID gives a reader nothing to judge."""
+    used: list[tuple[str, str, str, str]] = []            # step, key, qid, label
+    for step_obj in draft.get("steps") or []:
+        for key, value in (step_obj.get("prefill") or {}).items():
+            for entry in value if isinstance(value, list) else [value]:
+                if not isinstance(entry, dict):
+                    continue
+                m = _WIKIDATA_URI_RE.match(str(entry.get("uri") or ""))
+                if m:
+                    used.append((step_obj.get("step", ""), key, m.group(1),
+                                 str(entry.get("label") or "")))
+    if not used:
+        return []
+    try:
+        items = wikidata_items(sorted({qid for _, _, qid, _ in used}))
+    except (GroundingError, ApiError, OSError, ValueError) as e:
+        return [_finding("warning", "wikidata",
+                         f"the Wikidata items could not be checked ({e}); retry "
+                         f"before publishing")]
+
+    out: list[dict] = []
+    for step, key, qid, label in used:
+        where, at = f"{step}.{key}", {"step": step, "field": key, "qid": qid}
+        item = items.get(qid)
+        if item is None:
+            out.append(_finding("error", "wikidata",
+                                f"{where}: {qid} ({label!r}) does not exist on "
+                                f"Wikidata", **at))
+            continue
+        wrong = next((NOT_A_TOPIC[t] for t in item["instanceOf"] if t in NOT_A_TOPIC), None)
+        if wrong:
+            out.append(_finding("error", "wikidata",
+                                f"{where}: {qid} ({item['label']!r}) is {wrong}, not a "
+                                f"topic. Write `label (Q…)` in the draft with the item "
+                                f"you mean, then re-run build-chain-draft", **at))
+            continue
+        asked, got = label.casefold(), item["label"].casefold()
+        if asked and got and asked not in got and got not in asked:
+            out.append(_finding("warning", "wikidata",
+                                f"{where}: labelled {label!r}, but {qid} is "
+                                f"{item['label']!r} ({item['description']})", **at))
+            continue
+        out.append(_finding("info", "wikidata",
+                            f"{where}: {qid} -> {item['label']} "
+                            f"({item['description']})", **at))
+    return out
+
+
+def _check_date_source(draft: dict) -> list[dict]:
+    """A completion date taken from CITATION.cff is the release date."""
+    return [_finding("warning", "date",
+                     f"{s['step']}.date ({(s.get('prefill') or {}).get('date')}) is the "
+                     f"release date from CITATION.cff, not a drafted completion date. "
+                     f"Confirm that is when the study finished",
+                     step=s["step"], field="date")
+            for s in draft.get("steps") or []
+            if s.get("step") in ("05_outcome", "08_synthesis")
+            and (s.get("provenance") or {}).get("date") == "CITATION.cff"]
+
+
 def validate_chain_draft(path: str, *, live: bool = True) -> dict:
     """Check a `chain-draft.json` before it is handed to the chain wizard."""
     target = Path(path).expanduser()
@@ -332,6 +411,8 @@ def validate_chain_draft(path: str, *, live: bool = True) -> dict:
                                     live=live)
         findings += _check_carry_forward(draft)
         findings += _check_dois(draft)
+        findings += _check_wikidata(draft)
+        findings += _check_date_source(draft)
 
     counts = {level: sum(1 for f in findings if f["severity"] == level)
               for level in ("error", "warning", "info")}

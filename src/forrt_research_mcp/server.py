@@ -403,6 +403,10 @@ def validate_chain_draft(path: str, live: bool = True) -> dict:
       - values violating the template's own regex (the Quote's 500-character cap
         lives there), an invalid vocabulary term, a malformed date, an
         unresolved `{{TOKEN}}`, or a DOI that does not resolve;
+      - a Wikidata item that is missing, is a surname or disambiguation page, or
+        does not match its label. Read the descriptions of the others: a real
+        item can still be the wrong sense;
+      - a completion date that is really the release date from CITATION.cff;
       - a `carry_forward` edge that runs backwards through the chain.
 
     Fields the wizard fills itself are exempt, not reported missing: `02_aida`

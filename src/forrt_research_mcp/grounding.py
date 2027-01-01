@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -139,12 +140,30 @@ def resolve_doi(doi: str) -> dict:
     }
 
 
+WIKIDATA_ATTEMPTS = 3
+WIKIDATA_WAIT = 2.0  # seconds between attempts
+
+# Under load Wikidata replies HTTP 200 with an `error`, or without the results key.
+# Unchecked, that reads as "no such item". A real no-match has the key, empty.
+_WIKIDATA_ANSWER_KEY = {"wbsearchentities": "search", "wbgetentities": "entities"}
+
+
 def _wikidata_api(params: dict) -> dict:
     url = f"{WIKIDATA_API}?{urllib.parse.urlencode({**params, 'format': 'json'})}"
-    status, body = _get(url, "application/json")
-    if status != 200 or not body:
-        raise GroundingError(f"Wikidata API returned HTTP {status}")
-    return json.loads(body)
+    why = ""
+    for attempt in range(WIKIDATA_ATTEMPTS):
+        if attempt:
+            time.sleep(WIKIDATA_WAIT)
+        status, body = _get(url, "application/json")
+        if status != 200 or not body:
+            why = f"HTTP {status}"
+            continue
+        data = json.loads(body)
+        if "error" not in data and _WIKIDATA_ANSWER_KEY.get(params["action"], "") in data:
+            return data
+        why = (data.get("error") or {}).get("code") or "an incomplete answer"
+    raise GroundingError(f"Wikidata API returned {why}; this does not mean the item "
+                         f"is missing — retry")
 
 
 def _types_of(qids: list[str]) -> dict[str, list[dict]]:
@@ -182,6 +201,33 @@ def _types_of(qids: list[str]) -> dict[str, list[dict]]:
 
     return {q: [{"qid": t, "label": labels.get(t, "")} for t in ts]
             for q, ts in by_qid.items()}
+
+
+def wikidata_items(qids: list[str]) -> dict[str, dict | None]:
+    """What each QID actually is: {label, description, instanceOf}, or None if
+    there is no such item. Fetched by id, not searched."""
+    out: dict[str, dict | None] = {}
+    for i in range(0, len(qids), 50):
+        batch = qids[i:i + 50]
+        data = _wikidata_api({
+            "action": "wbgetentities", "ids": "|".join(batch),
+            "props": "labels|descriptions|claims", "languages": "en",
+        })
+        for qid in batch:
+            entity = data["entities"].get(qid)
+            if not entity or "missing" in entity:
+                out[qid] = None
+                continue
+            values = (((s.get("mainsnak") or {}).get("datavalue") or {}).get("value")
+                      for s in (entity.get("claims") or {}).get("P31") or [])
+            out[qid] = {
+                "label": ((entity.get("labels") or {}).get("en") or {}).get("value", ""),
+                "description": ((entity.get("descriptions") or {}).get("en") or {})
+                .get("value", ""),
+                "instanceOf": [v["id"] for v in values
+                               if isinstance(v, dict) and v.get("id")],
+            }
+    return out
 
 
 def wikidata_lookup(query: str, expected_type: str = "", limit: int = 5) -> dict:

@@ -237,3 +237,30 @@ class TestCslShapeVariance:
     def test_an_empty_container_still_resolves(self, monkeypatch):
         stub_http(monkeypatch, 200, json.dumps({**OLIVER_CSL, "container-title": []}))
         assert resolve_doi("10.1038/x")["resolves"] is True
+
+
+class TestWikidataUnderLoad:
+    """HTTP 200 with no results in it used to read as "no such item"."""
+
+    @pytest.fixture(autouse=True)
+    def _no_wait(self, monkeypatch):
+        monkeypatch.setattr(G, "WIKIDATA_WAIT", 0)
+
+    @pytest.mark.parametrize("busy", [
+        '{"error": {"code": "cirrussearch-too-busy-error"}}', '{"success": 1}'])
+    def test_busy_is_retried_then_raised(self, monkeypatch, busy):
+        replies = [busy, '{"search": [], "success": 1}']
+        monkeypatch.setattr(G, "_get", lambda *a, **k: (200, replies.pop(0)))
+        assert G.wikidata_lookup("zzqxv")["count"] == 0
+        monkeypatch.setattr(G, "_get", lambda *a, **k: (200, busy))
+        with pytest.raises(G.GroundingError, match="retry"):
+            G.wikidata_lookup("remote sensing")
+
+    def test_items_are_read_by_id(self, monkeypatch):
+        reply = ('{"entities": {"Q16869970": {"labels": {"en": {"value": "Flood"}},'
+                 '"descriptions": {"en": {"value": "family name"}}, "claims": {"P31": [{"mainsnak":'
+                 '{"datavalue": {"value": {"id": "Q101352"}}}}]}}, "Q9": {"missing": ""}}}')
+        monkeypatch.setattr(G, "_get", lambda *a, **k: (200, reply))
+        assert G.wikidata_items(["Q16869970", "Q9"]) == {
+            "Q16869970": {"label": "Flood", "description": "family name",
+                          "instanceOf": ["Q101352"]}, "Q9": None}
